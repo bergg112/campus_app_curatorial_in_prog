@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -34,14 +35,44 @@ class _Post {
   final String caption;
   final String imageUrl;
   final String status; // approved | pending | rejected
-  _Post({required this.id, required this.caption, required this.imageUrl, this.status = 'approved'});
+  final int? approvedAt; // ms seit 1970 (nur bei freigegebenen Posts)
+  _Post({
+    required this.id,
+    required this.caption,
+    required this.imageUrl,
+    this.status = 'approved',
+    this.approvedAt,
+  });
 
   factory _Post.fromJson(Map<String, dynamic> j) => _Post(
         id: j['id'] as String,
         caption: (j['caption'] ?? '') as String,
         imageUrl: j['imageUrl'] as String,
         status: (j['status'] ?? 'approved') as String,
+        approvedAt: j['approvedAt'] as int?,
       );
+}
+
+/// Fehler der API. Die Nachricht ist für Nutzer gedacht (keine URLs, keine Technik).
+class _ApiException implements Exception {
+  final String message;
+  final int? statusCode;
+  _ApiException(this.message, [this.statusCode]);
+
+  @override
+  String toString() => message;
+}
+
+_ApiException _serverError(int code) =>
+    _ApiException('Der Server antwortet gerade nicht.\nBitte versuche es später erneut.', code);
+
+/// Wandelt jeden Fehler in eine verständliche Meldung um.
+String _friendlyError(Object e) {
+  if (e is _ApiException) return e.message;
+  if (e is SocketException || e is http.ClientException || e is TimeoutException || e is HandshakeException) {
+    return 'Keine Internetverbindung.\nBitte prüfe deine Verbindung und versuche es erneut.';
+  }
+  return 'Etwas ist schiefgelaufen.\nBitte versuche es später erneut.';
 }
 
 class _Api {
@@ -49,12 +80,20 @@ class _Api {
 
   static Map<String, String> _auth(String pw) => {'Authorization': 'Bearer $pw'};
 
-  static Future<List<_Post>> feed({required DateTime since}) async {
+  /// Freigegebene Posts ab [since] (inklusive) bis [until] (exklusiv, optional).
+  static Future<List<_Post>> feed({required DateTime since, DateTime? until}) async {
     final res = await http
-        .get(_u('/posts', {'since': since.millisecondsSinceEpoch.toString()}))
+        .get(_u('/posts', {
+          'since': since.millisecondsSinceEpoch.toString(),
+          if (until != null) 'until': until.millisecondsSinceEpoch.toString(),
+        }))
         .timeout(const Duration(seconds: 20));
-    if (res.statusCode != 200) throw 'Serverfehler (${res.statusCode})';
-    return (jsonDecode(utf8.decode(res.bodyBytes)) as List).map((e) => _Post.fromJson(e)).toList();
+    if (res.statusCode != 200) throw _serverError(res.statusCode);
+    final posts = (jsonDecode(utf8.decode(res.bodyBytes)) as List).map((e) => _Post.fromJson(e)).toList();
+    // Sicherheitsnetz: auch dann korrekt filtern, wenn der Worker "until" (noch) nicht kennt.
+    if (until == null) return posts;
+    final limit = until.millisecondsSinceEpoch;
+    return posts.where((p) => p.approvedAt == null || p.approvedAt! < limit).toList();
   }
 
   static Future<void> upload(List<int> bytes, String caption) async {
@@ -65,7 +104,12 @@ class _Api {
           body: bytes,
         )
         .timeout(const Duration(seconds: 60));
-    if (res.statusCode != 201) throw 'Upload fehlgeschlagen (${res.statusCode})';
+    if (res.statusCode == 429) {
+      throw _ApiException('Zu viele Uploads.\nBitte versuche es später erneut.', 429);
+    }
+    if (res.statusCode != 201) {
+      throw _ApiException('Das Foto konnte nicht gesendet werden.\nBitte versuche es später erneut.', res.statusCode);
+    }
   }
 
   /// true = Passwort korrekt
@@ -73,14 +117,17 @@ class _Api {
     final res = await http.get(_u('/admin/check'), headers: _auth(pw)).timeout(const Duration(seconds: 15));
     if (res.statusCode == 200) return true;
     if (res.statusCode == 401) return false;
-    throw 'Serverfehler (${res.statusCode})';
+    if (res.statusCode == 429) {
+      throw _ApiException('Zu viele Versuche.\nBitte warte einen Moment und versuche es erneut.', 429);
+    }
+    throw _serverError(res.statusCode);
   }
 
   static Future<({int openCount, List<_Post> posts})> adminPosts(String pw, {required bool open}) async {
     final res = await http
         .get(_u('/admin/posts', {'status': open ? 'pending' : 'done'}), headers: _auth(pw))
         .timeout(const Duration(seconds: 20));
-    if (res.statusCode != 200) throw 'Serverfehler (${res.statusCode})';
+    if (res.statusCode != 200) throw _serverError(res.statusCode);
     final j = jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
     return (
       openCount: (j['openCount'] ?? 0) as int,
@@ -93,7 +140,7 @@ class _Api {
         .post(_u('/admin/posts/$id'),
             headers: {..._auth(pw), 'Content-Type': 'application/json'}, body: jsonEncode({'action': action}))
         .timeout(const Duration(seconds: 20));
-    if (res.statusCode != 200) throw 'Serverfehler (${res.statusCode})';
+    if (res.statusCode != 200) throw _serverError(res.statusCode);
   }
 }
 
@@ -125,12 +172,12 @@ class _CuratorialScreenState extends State<CuratorialScreen> {
     final now = DateTime.now();
     final startOfToday = DateTime(now.year, now.month, now.day);
 
+    // "Heute" = nur heute (ab Mitternacht).
+    // "Letzte 14 Tage" = die 14 Tage davor (gestern und davor), OHNE heute.
     if (_today) {
       return _Api.feed(since: startOfToday);
-    } else {
-      final startOfWeek = startOfToday.subtract(Duration(days: now.weekday - 1));
-      return _Api.feed(since: startOfWeek);
     }
+    return _Api.feed(since: startOfToday.subtract(const Duration(days: 14)), until: startOfToday);
   }
 
 
@@ -178,7 +225,7 @@ class _CuratorialScreenState extends State<CuratorialScreen> {
         ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Falsches Passwort.')));
       }
     } catch (e) {
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Fehler: $e')));
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(_friendlyError(e))));
     }
   }
 
@@ -230,7 +277,7 @@ class _CuratorialScreenState extends State<CuratorialScreen> {
                 const SizedBox(width: 12),
                 Expanded(
                   child: _Pill(
-                    label: 'In letzter Zeit',
+                    label: 'Letzte 14 Tage',
                     selected: !_today,
                     onTap: () {
                       if (_today) {
@@ -259,11 +306,11 @@ class _CuratorialScreenState extends State<CuratorialScreen> {
                     return const Center(child: CircularProgressIndicator());
                   }
                   if (snap.hasError) {
-                    return _Scrollable(child: _Message('Fehler beim Laden:\n${snap.error}'));
+                    return _Scrollable(child: _Message(_friendlyError(snap.error!), onRetry: _reload, icon: Icons.wifi_off_rounded));
                   }
                   final posts = snap.data ?? [];
                   if (posts.isEmpty) {
-                    return _Scrollable(child: _Message(_today ? 'Heute noch keine Fotos.' : 'Diese Woche noch keine Fotos.'));
+                    return _Scrollable(child: _Message(_today ? 'Heute noch keine Fotos.' : 'In den letzten 14 Tagen noch keine Fotos.'));
                   }
                   return ListView.builder(
                     physics: const AlwaysScrollableScrollPhysics(),
@@ -396,7 +443,7 @@ class _SubmitPhotoScreenState extends State<SubmitPhotoScreen> {
       Navigator.of(context).pop();
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Danke! Dein Foto wird geprüft.')));
     } catch (e) {
-      if (mounted) _snack('Senden fehlgeschlagen: $e');
+      if (mounted) _snack(_friendlyError(e));
     } finally {
       if (mounted) setState(() => _uploading = false);
     }
@@ -502,7 +549,7 @@ class _ReviewScreenState extends State<ReviewScreen> {
     try {
       return await _Api.adminPosts(widget.password, open: _open);
     } catch (e) {
-      if (e.toString().contains('401') && mounted) Navigator.of(context).pop('logout');
+      if (e is _ApiException && e.statusCode == 401 && mounted) Navigator.of(context).pop('logout');
       rethrow;
     }
   }
@@ -519,7 +566,7 @@ class _ReviewScreenState extends State<ReviewScreen> {
       await _Api.moderate(widget.password, p.id, action);
       _reload();
     } catch (e) {
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Fehler: $e')));
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(_friendlyError(e))));
     }
   }
 
@@ -574,7 +621,7 @@ class _ReviewScreenState extends State<ReviewScreen> {
                 child: snap.connectionState != ConnectionState.done
                     ? const Center(child: CircularProgressIndicator())
                     : snap.hasError
-                        ? _Message('Fehler beim Laden:\n${snap.error}')
+                        ? _Message(_friendlyError(snap.error!), onRetry: _reload, icon: Icons.wifi_off_rounded)
                         : data!.posts.isEmpty
                             ? _Message(_open ? 'Nichts zu prüfen.' : 'Noch nichts erledigt.')
                             : RefreshIndicator(
@@ -703,13 +750,34 @@ class _ActionButton extends StatelessWidget {
 
 class _Message extends StatelessWidget {
   final String text;
-  const _Message(this.text);
+  final VoidCallback? onRetry;
+  final IconData? icon;
+  const _Message(this.text, {this.onRetry, this.icon});
 
   @override
   Widget build(BuildContext context) => Center(
-      child: Padding(
+        child: Padding(
           padding: const EdgeInsets.all(24),
-          child: Text(text, textAlign: TextAlign.center, style: const TextStyle(color: _kMuted))));
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (icon != null) ...[
+                Icon(icon, size: 40, color: _kMuted),
+                const SizedBox(height: 12),
+              ],
+              Text(text, textAlign: TextAlign.center, style: const TextStyle(color: _kMuted, fontSize: 15)),
+              if (onRetry != null) ...[
+                const SizedBox(height: 16),
+                TextButton.icon(
+                  onPressed: onRetry,
+                  icon: const Icon(Icons.refresh, size: 18),
+                  label: const Text('Erneut versuchen'),
+                ),
+              ],
+            ],
+          ),
+        ),
+      );
 }
 
 /// Damit Pull-to-Refresh auch bei leerer Liste funktioniert.
