@@ -75,6 +75,9 @@ String _friendlyError(Object e) {
   return 'Etwas ist schiefgelaufen.\nBitte versuche es später erneut.';
 }
 
+/// Server-Probleme bekommen ein anderes Symbol als fehlendes Internet.
+IconData _errorIcon(Object e) => e is _ApiException ? Icons.cloud_off_rounded : Icons.wifi_off_rounded;
+
 class _Api {
   static Uri _u(String path, [Map<String, String>? q]) => Uri.parse('$kCuratorialApi$path').replace(queryParameters: q);
 
@@ -183,8 +186,34 @@ class _CuratorialScreenState extends State<CuratorialScreen> {
 
   void _reload() => setState(() => _future = _load());
 
-  Future<void> _openCamera() async {
-    await Navigator.of(context).push(MaterialPageRoute(builder: (_) => const SubmitPhotoScreen()));
+  /// Auswahl: Kamera oder Galerie, danach der Einreichen-Screen.
+  Future<void> _openSubmit() async {
+    final source = await showModalBottomSheet<ImageSource>(
+      context: context,
+      backgroundColor: _kCard,
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const SizedBox(height: 8),
+            ListTile(
+              leading: const Icon(Icons.photo_camera_rounded, color: Colors.white),
+              title: const Text('Foto aufnehmen', style: TextStyle(color: Colors.white)),
+              onTap: () => Navigator.pop(ctx, ImageSource.camera),
+            ),
+            ListTile(
+              leading: const Icon(Icons.photo_library_rounded, color: Colors.white),
+              title: const Text('Aus Galerie wählen', style: TextStyle(color: Colors.white)),
+              onTap: () => Navigator.pop(ctx, ImageSource.gallery),
+            ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+    if (source == null || !mounted) return;
+    await Navigator.of(context).push(MaterialPageRoute(builder: (_) => SubmitPhotoScreen(source: source)));
   }
 
   /// Langes Drücken auf den Titel -> Passwort -> Admin-Bereich.
@@ -244,8 +273,8 @@ class _CuratorialScreenState extends State<CuratorialScreen> {
       backgroundColor: _kBg,
       floatingActionButton: FloatingActionButton(
         backgroundColor: _kAccent,
-        onPressed: _openCamera,
-        child: const Icon(Icons.photo_camera_rounded, color: Colors.white),
+        onPressed: _openSubmit,
+        child: const Icon(Icons.add_a_photo_rounded, color: Colors.white),
       ),
       body: Column(
         children: [
@@ -306,7 +335,7 @@ class _CuratorialScreenState extends State<CuratorialScreen> {
                     return const Center(child: CircularProgressIndicator());
                   }
                   if (snap.hasError) {
-                    return _Scrollable(child: _Message(_friendlyError(snap.error!), onRetry: _reload, icon: Icons.wifi_off_rounded));
+                    return _Scrollable(child: _Message(_friendlyError(snap.error!), onRetry: _reload, icon: _errorIcon(snap.error!)));
                   }
                   final posts = snap.data ?? [];
                   if (posts.isEmpty) {
@@ -373,7 +402,9 @@ class _PostCard extends StatelessWidget {
 // ---------------------------------------------------------------------------
 
 class SubmitPhotoScreen extends StatefulWidget {
-  const SubmitPhotoScreen({super.key});
+  /// Woher das Foto kommt: Kamera oder Galerie.
+  final ImageSource source;
+  const SubmitPhotoScreen({super.key, this.source = ImageSource.camera});
 
   @override
   State<SubmitPhotoScreen> createState() => _SubmitPhotoScreenState();
@@ -399,7 +430,7 @@ class _SubmitPhotoScreenState extends State<SubmitPhotoScreen> {
 
   Future<void> _takePhoto() async {
     try {
-      final XFile? shot = await _picker.pickImage(source: ImageSource.camera);
+      final XFile? shot = await _picker.pickImage(source: widget.source);
       if (shot == null) {
         if (mounted && _image == null) Navigator.of(context).pop();
         return;
@@ -427,7 +458,9 @@ class _SubmitPhotoScreenState extends State<SubmitPhotoScreen> {
       setState(() => _image = result);
     } catch (e) {
       if (!mounted) return;
-      _snack('Kamera nicht verfügbar: $e');
+      _snack(widget.source == ImageSource.camera
+          ? 'Kamera nicht verfügbar.'
+          : 'Das Foto konnte nicht geladen werden.');
       Navigator.of(context).pop();
     }
   }
@@ -477,7 +510,7 @@ class _SubmitPhotoScreenState extends State<SubmitPhotoScreen> {
                               _takePhoto();
                             },
                       icon: const Icon(Icons.refresh, size: 18),
-                      label: const Text('Neues Foto'),
+                      label: Text(widget.source == ImageSource.camera ? 'Neues Foto' : 'Anderes Foto'),
                     ),
                     const SizedBox(height: 4),
                     Container(
@@ -621,7 +654,7 @@ class _ReviewScreenState extends State<ReviewScreen> {
                 child: snap.connectionState != ConnectionState.done
                     ? const Center(child: CircularProgressIndicator())
                     : snap.hasError
-                        ? _Message(_friendlyError(snap.error!), onRetry: _reload, icon: Icons.wifi_off_rounded)
+                        ? _Message(_friendlyError(snap.error!), onRetry: _reload, icon: _errorIcon(snap.error!))
                         : data!.posts.isEmpty
                             ? _Message(_open ? 'Nichts zu prüfen.' : 'Noch nichts erledigt.')
                             : RefreshIndicator(
